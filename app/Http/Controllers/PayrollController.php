@@ -5033,7 +5033,10 @@ class PayrollController extends Controller
             $periods = ThirteenthMonthPeriod::whereIn(
                 'id',
                 $pays->pluck('period_id')
-            )->get()->keyBy('id');
+            )
+                ->where('is_archived', false)
+                ->get()
+                ->keyBy('id');
 
             // ========================================
             // FORMAT PAYSLIP DATA
@@ -5042,6 +5045,17 @@ class PayrollController extends Controller
 
                 $period = $periods->get($pay->period_id);
 
+                // Determine payroll status
+                if (!$period) {
+                    $status = 'Unavailable';
+                } elseif ($period->is_locked) {
+                    $status = 'Locked';
+                } elseif ($period->is_draft) {
+                    $status = 'Draft';
+                } else {
+                    $status = 'Processed';
+                }
+
                 return [
                     'id'          => $pay->id,
                     'period_id'   => $pay->period_id,
@@ -5049,6 +5063,7 @@ class PayrollController extends Controller
                     'start_date'  => $period?->start_date,
                     'end_date'    => $period?->end_date,
                     'amount'      => (float) $pay->amount,
+                    'status'      => $status,
                     'remarks'     => $pay->remarks,
                     'created_at'  => $pay->created_at,
                 ];
@@ -5083,6 +5098,7 @@ class PayrollController extends Controller
             ], 500);
         }
     }
+
 
 
     public function getPaysByPeriod($periodId, Request $request)
