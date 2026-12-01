@@ -13,6 +13,7 @@ class LeaveType extends Model
 
     protected $fillable = [
         'leave_name',
+        'balance_group',
         'description',
         'max_days',
         'is_paid',

@@ -75,12 +75,18 @@ class LeaveTypeController extends Controller
     // Create Leave Type
     // ================================
 
+
     public function createLeaveType(Request $request)
     {
         try {
 
+            // ========================================
+            // VALIDATION
+            // ========================================
+
             $validated = $request->validate([
                 'leave_name' => 'required|string|max:150|unique:leave_types,leave_name',
+                'balance_group' => 'nullable|string|max:100',
                 'description' => 'nullable|string',
                 'max_days' => 'required|integer|min:1',
                 'is_paid' => 'required|boolean',
@@ -88,7 +94,7 @@ class LeaveTypeController extends Controller
 
                 // Employee assignments
                 'employees' => 'nullable|array',
-                'employees.*.employee_id' => 'required|integer|exists:employees,id',
+                'employees.*.employee_id' => 'required|integer|distinct|exists:employees,id',
                 'employees.*.allocated_days' => 'required|numeric|min:0',
             ]);
 
@@ -100,6 +106,7 @@ class LeaveTypeController extends Controller
 
             $leaveType = LeaveType::create([
                 'leave_name' => $validated['leave_name'],
+                'balance_group' => $validated['balance_group'] ?? null,
                 'description' => $validated['description'] ?? null,
                 'max_days' => $validated['max_days'],
                 'is_paid' => $validated['is_paid'],
@@ -110,82 +117,212 @@ class LeaveTypeController extends Controller
             $assignedEmployees = [];
 
             // ========================================
-            // ASSIGN LEAVE TYPE TO EMPLOYEES
+            // ASSIGN EMPLOYEES
             // ========================================
 
-            if (isset($validated['employees']) && count($validated['employees']) > 0) {
+            foreach ($validated['employees'] ?? [] as $employeeData) {
 
-                foreach ($validated['employees'] as $employeeData) {
+                // ----------------------------------------
+                // CHECK EMPLOYEE
+                // ----------------------------------------
 
-                    // ----------------------------------------
-                    // Check employee
-                    // ----------------------------------------
+                $employee = Employee::where('id', $employeeData['employee_id'])
+                    ->where('is_archived', 0)
+                    ->where('is_active', 1)
+                    ->first();
 
-                    $employee = Employee::where('id', $employeeData['employee_id'])
-                        ->where('is_archived', 0)
-                        ->where('is_active', 1)
-                        ->first();
+                if (!$employee) {
 
-                    if (!$employee) {
+                    DB::rollBack();
 
-                        DB::rollBack();
+                    return response()->json([
+                        'isSuccess' => false,
+                        'message' => 'Employee is inactive, archived, or does not exist.',
+                        'employee_id' => $employeeData['employee_id'],
+                    ], 404);
+                }
 
-                        return response()->json([
-                            'isSuccess' => false,
-                            'message' => 'Employee is inactive, archived, or does not exist.',
-                            'employee_id' => $employeeData['employee_id'],
-                        ], 404);
-                    }
+                // ----------------------------------------
+                // CHECK DUPLICATE ASSIGNMENT
+                // ----------------------------------------
 
-                    // ----------------------------------------
-                    // Check duplicate assignment
-                    // ----------------------------------------
+                $existingAssignment = EmployeeLeaveType::where(
+                    'employee_id',
+                    $employee->id
+                )
+                    ->where('leave_type_id', $leaveType->id)
+                    ->where('is_archived', 0)
+                    ->first();
 
-                    $existingAssignment = EmployeeLeaveType::where(
-                        'employee_id',
-                        $employee->id
-                    )
-                        ->where('leave_type_id', $leaveType->id)
-                        ->where('is_archived', 0)
-                        ->first();
+                if ($existingAssignment) {
 
-                    if ($existingAssignment) {
+                    DB::rollBack();
 
-                        DB::rollBack();
-
-                        return response()->json([
-                            'isSuccess' => false,
-                            'message' => 'Employee is already assigned to this leave type.',
-                            'employee_id' => $employee->id,
-                            'leave_type_id' => $leaveType->id,
-                        ], 409);
-                    }
-
-                    // ----------------------------------------
-                    // Create employee leave assignment
-                    // ----------------------------------------
-
-                    $employeeLeaveType = EmployeeLeaveType::create([
+                    return response()->json([
+                        'isSuccess' => false,
+                        'message' => 'Employee is already assigned to this leave type.',
                         'employee_id' => $employee->id,
                         'leave_type_id' => $leaveType->id,
-                        'allocated_days' => $employeeData['allocated_days'],
-                        'used_days' => 0,
-                        'remaining_days' => $employeeData['allocated_days'],
-                        'is_active' => 1,
-                        'is_archived' => 0,
-                    ]);
-
-                    // ----------------------------------------
-                    // Load relationships
-                    // ----------------------------------------
-
-                    $employeeLeaveType->load([
-                        'employee',
-                        'leaveType',
-                    ]);
-
-                    $assignedEmployees[] = $employeeLeaveType;
+                    ], 409);
                 }
+
+                $allocatedDays = (float) $employeeData['allocated_days'];
+
+                // ========================================
+                // SHARED BALANCE HANDLING
+                // ========================================
+
+                if (!empty($leaveType->balance_group)) {
+
+                    // ----------------------------------------
+                    // FIND EXISTING SHARED BALANCE
+                    // ----------------------------------------
+
+                    $sharedBalance = DB::table('employee_leave_balances')
+                        ->where('employee_id', $employee->id)
+                        ->where('balance_group', $leaveType->balance_group)
+                        ->where('is_archived', 0)
+                        ->lockForUpdate()
+                        ->first();
+
+                    // ----------------------------------------
+                    // CREATE SHARED BALANCE IF NOT EXISTS
+                    // ----------------------------------------
+
+                    if (!$sharedBalance) {
+
+                        /*
+                     * Check existing assignments belonging
+                     * to the same balance group.
+                     *
+                     * This preserves previously used leave days
+                     * when converting existing assignments.
+                     */
+
+                        $existingGroupAssignments = EmployeeLeaveType::where(
+                            'employee_id',
+                            $employee->id
+                        )
+                            ->where('is_archived', 0)
+                            ->where('is_active', 1)
+                            ->whereHas('leaveType', function ($query) use ($leaveType) {
+                                $query->where(
+                                    'balance_group',
+                                    $leaveType->balance_group
+                                )
+                                    ->where('is_archived', 0);
+                            })
+                            ->get();
+
+                        if ($existingGroupAssignments->isNotEmpty()) {
+
+                            // Use one shared allocation, not the sum
+                            // of duplicated individual allocations.
+
+                            $sharedAllocatedDays = (float) $existingGroupAssignments
+                                ->max('allocated_days');
+
+                            // Combine actual usage across leave types.
+                            $sharedUsedDays = (float) $existingGroupAssignments
+                                ->sum('used_days');
+
+                            $sharedRemainingDays = max(
+                                0,
+                                $sharedAllocatedDays - $sharedUsedDays
+                            );
+                        } else {
+
+                            // First leave type in this balance group.
+
+                            $sharedAllocatedDays = $allocatedDays;
+                            $sharedUsedDays = 0;
+                            $sharedRemainingDays = $allocatedDays;
+                        }
+
+                        // ----------------------------------------
+                        // SAVE SHARED BALANCE
+                        // ----------------------------------------
+
+                        $balanceId = DB::table('employee_leave_balances')
+                            ->insertGetId([
+                                'employee_id' => $employee->id,
+                                'leave_type_id' => $leaveType->id,
+                                'balance_group' => $leaveType->balance_group,
+                                'allocated_days' => $sharedAllocatedDays,
+                                'used_days' => $sharedUsedDays,
+                                'remaining_days' => $sharedRemainingDays,
+                                'created_at' => now(),
+                                'updated_at' => now(),
+                                'is_archived' => 0,
+                            ]);
+
+                        $sharedBalance = DB::table('employee_leave_balances')
+                            ->where('id', $balanceId)
+                            ->first();
+                    }
+
+                    // ----------------------------------------
+                    // USE EXISTING SHARED BALANCE
+                    // ----------------------------------------
+
+                    $allocatedDays = (float) $sharedBalance->allocated_days;
+                    $usedDays = (float) $sharedBalance->used_days;
+                    $remainingDays = (float) $sharedBalance->remaining_days;
+
+                    // ----------------------------------------
+                    // SYNCHRONIZE EXISTING ASSIGNMENTS
+                    // ----------------------------------------
+
+                    EmployeeLeaveType::where('employee_id', $employee->id)
+                        ->where('is_archived', 0)
+                        ->where('is_active', 1)
+                        ->whereHas('leaveType', function ($query) use ($leaveType) {
+                            $query->where(
+                                'balance_group',
+                                $leaveType->balance_group
+                            )
+                                ->where('is_archived', 0);
+                        })
+                        ->update([
+                            'allocated_days' => $allocatedDays,
+                            'used_days' => $usedDays,
+                            'remaining_days' => $remainingDays,
+                            'updated_at' => now(),
+                        ]);
+                } else {
+
+                    // ========================================
+                    // NORMAL INDIVIDUAL LEAVE BALANCE
+                    // ========================================
+
+                    $usedDays = 0;
+                    $remainingDays = $allocatedDays;
+                }
+
+                // ========================================
+                // CREATE EMPLOYEE LEAVE ASSIGNMENT
+                // ========================================
+
+                $employeeLeaveType = EmployeeLeaveType::create([
+                    'employee_id' => $employee->id,
+                    'leave_type_id' => $leaveType->id,
+                    'allocated_days' => $allocatedDays,
+                    'used_days' => $usedDays,
+                    'remaining_days' => $remainingDays,
+                    'is_active' => 1,
+                    'is_archived' => 0,
+                ]);
+
+                // ----------------------------------------
+                // LOAD RELATIONSHIPS
+                // ----------------------------------------
+
+                $employeeLeaveType->load([
+                    'employee',
+                    'leaveType',
+                ]);
+
+                $assignedEmployees[] = $employeeLeaveType;
             }
 
             // ========================================
@@ -203,6 +340,10 @@ class LeaveTypeController extends Controller
             ], 201);
         } catch (\Illuminate\Validation\ValidationException $e) {
 
+            if (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+
             return response()->json([
                 'isSuccess' => false,
                 'message' => 'Validation failed.',
@@ -210,7 +351,9 @@ class LeaveTypeController extends Controller
             ], 422);
         } catch (\Exception $e) {
 
-            DB::rollBack();
+            if (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
 
             return response()->json([
                 'isSuccess' => false,
@@ -219,6 +362,7 @@ class LeaveTypeController extends Controller
             ], 500);
         }
     }
+
 
 
     // ================================

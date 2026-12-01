@@ -238,6 +238,7 @@ class AttendanceController extends Controller
     }
 
 
+
     public function getMyLeaveBalances()
     {
         try {
@@ -257,32 +258,84 @@ class AttendanceController extends Controller
 
             $employeeId = $user->id;
 
-
             // ========================================
-            // GET MY ASSIGNED LEAVE BALANCES
+            // GET ASSIGNED LEAVE BALANCES
             // ========================================
 
-            $balances = EmployeeLeaveType::with([
-                'leaveType'
-            ])
+            $assignments = EmployeeLeaveType::with('leaveType')
                 ->where('employee_id', $employeeId)
-
-                // Assignment must not be archived
                 ->where('is_archived', 0)
-
-                // Leave type must not be archived
                 ->whereHas('leaveType', function ($query) {
                     $query->where('is_archived', 0);
                 })
+                ->get();
 
+            // ========================================
+            // GET SHARED LEAVE BALANCES
+            // ========================================
+
+            $sharedBalances = DB::table('employee_leave_balances')
+                ->where('employee_id', $employeeId)
+                ->where('is_archived', 0)
                 ->get()
-                ->map(function ($assignment) {
+                ->keyBy('balance_group');
+
+            // ========================================
+            // FORMAT LEAVE BALANCES
+            // ========================================
+
+            $balances = $assignments
+                ->map(function ($assignment) use ($sharedBalances) {
 
                     $leaveType = $assignment->leaveType;
+
+                    if (!$leaveType) {
+                        return null;
+                    }
+
+                    $balanceGroup = $leaveType->balance_group ?? null;
+
+                    // ========================================
+                    // DETERMINE BALANCE SOURCE
+                    // ========================================
+
+                    if (!empty($balanceGroup)) {
+
+                        // Shared leave balance
+                        $sharedBalance = $sharedBalances->get($balanceGroup);
+
+                        $allocatedDays = $sharedBalance
+                            ? $sharedBalance->allocated_days
+                            : 0;
+
+                        $usedDays = $sharedBalance
+                            ? $sharedBalance->used_days
+                            : 0;
+
+                        $remainingDays = $sharedBalance
+                            ? $sharedBalance->remaining_days
+                            : 0;
+                    } else {
+
+                        // Individual leave balance
+                        $allocatedDays = $assignment->allocated_days;
+                        $usedDays = $assignment->used_days;
+                        $remainingDays = $assignment->remaining_days;
+                    }
+
+                    // ========================================
+                    // RESPONSE DATA
+                    // ========================================
 
                     return [
                         'leave_type_id' => $leaveType->id,
                         'leave_name' => $leaveType->leave_name,
+
+                        // ========================================
+                        // BALANCE GROUP
+                        // ========================================
+
+                        'balance_group' => $balanceGroup,
 
                         // ========================================
                         // ASSIGNMENT STATUS
@@ -309,12 +362,12 @@ class AttendanceController extends Controller
                         // LEAVE BALANCE
                         // ========================================
 
-                        'allocated_days' => $assignment->allocated_days,
+                        'allocated_days' => (float) $allocatedDays,
 
-                        'used_days' => $assignment->used_days,
+                        'used_days' => (float) $usedDays,
 
                         'remaining_days' => max(
-                            $assignment->remaining_days,
+                            (float) $remainingDays,
                             0
                         ),
 
@@ -327,8 +380,8 @@ class AttendanceController extends Controller
                         'is_paid' => (bool) $leaveType->is_paid,
                     ];
                 })
+                ->filter()
                 ->values();
-
 
             // ========================================
             // RESPONSE
@@ -339,6 +392,11 @@ class AttendanceController extends Controller
                 'data' => $balances,
             ], 200);
         } catch (\Exception $e) {
+
+            Log::error('Failed to retrieve employee leave balances.', [
+                'employee_id' => auth()->id(),
+                'error' => $e->getMessage(),
+            ]);
 
             return response()->json([
                 'isSuccess' => false,
@@ -351,29 +409,77 @@ class AttendanceController extends Controller
 
 
 
+
     public function getAllLeaves()
     {
-        $leaves = Leave::with([
-            'employee:id,first_name,last_name,email,profile_picture',
-            'leaveType:id,leave_name'
-        ])
-            ->orderBy('created_at', 'desc')
-            ->get();
+        try {
 
-        $leaves->transform(function ($leave) {
+            // ========================================
+            // GET ALL LEAVE REQUESTS
+            // ========================================
 
-            // Convert profile picture to full URL
-            if ($leave->employee && $leave->employee->profile_picture) {
-                $leave->employee->profile_picture = asset($leave->employee->profile_picture);
-            }
+            $leaves = Leave::with([
+                'employee:id,first_name,last_name,email,profile_picture',
+                'leaveType:id,leave_name,balance_group'
+            ])
+                ->where('is_archived', 0)
 
-            return $leave;
-        });
+                ->whereHas('employee', function ($query) {
+                    $query->where('is_archived', 0);
+                })
 
-        return response()->json([
-            'isSuccess' => true,
-            'data' => $leaves
-        ]);
+                ->whereHas('leaveType', function ($query) {
+                    $query->where('is_archived', 0);
+                })
+
+                ->orderBy('created_at', 'desc')
+                ->get();
+
+            // ========================================
+            // FORMAT RESPONSE DATA
+            // ========================================
+
+            $leaves->transform(function ($leave) {
+
+                // Convert profile picture to full URL
+                if (
+                    $leave->employee &&
+                    $leave->employee->profile_picture
+                ) {
+                    $leave->employee->profile_picture = asset(
+                        $leave->employee->profile_picture
+                    );
+                }
+
+                return $leave;
+            });
+
+            // ========================================
+            // SUCCESS RESPONSE
+            // ========================================
+
+            return response()->json([
+                'isSuccess' => true,
+                'data'      => $leaves,
+                'summary'   => [
+                    'total' => $leaves->count(),
+                    'pending' => $leaves->where('status', 'Pending')->count(),
+                    'approved' => $leaves->where('status', 'Approved')->count(),
+                    'rejected' => $leaves->where('status', 'Rejected')->count(),
+                ],
+            ], 200);
+        } catch (\Exception $e) {
+
+            Log::error('Failed to retrieve all leave requests.', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'isSuccess' => false,
+                'message'   => 'Failed to retrieve leave requests.',
+                'error'     => $e->getMessage(),
+            ], 500);
+        }
     }
 
 
@@ -382,68 +488,78 @@ class AttendanceController extends Controller
     {
         try {
 
-            // ---------------------------------------------------------
-            // Validate status
-            // ---------------------------------------------------------
-
+            // ========================================
+            // VALIDATE STATUS
+            // ========================================
             $validated = $request->validate([
                 'status' => 'required|in:Approved,Rejected',
             ]);
 
-            // ---------------------------------------------------------
-            // Find active leave request
-            // ---------------------------------------------------------
+            // ========================================
+            // PROCESS LEAVE CONFIRMATION
+            // ========================================
+            $result = DB::transaction(function () use ($id, $validated) {
 
-            $leave = Leave::where('id', $id)
-                ->where('is_archived', 0)
-                ->first();
+                // Lock leave request to prevent duplicate approval
+                $leave = Leave::where('id', $id)
+                    ->where('is_archived', 0)
+                    ->lockForUpdate()
+                    ->first();
 
-            if (!$leave) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message'   => 'Leave request not found.',
-                ], 404);
-            }
+                if (!$leave) {
+                    return [
+                        'error' => true,
+                        'status' => 404,
+                        'message' => 'Leave request not found.',
+                    ];
+                }
 
-            // ---------------------------------------------------------
-            // Only Pending leave requests can be confirmed
-            // ---------------------------------------------------------
+                // Only pending requests can be confirmed
+                if ($leave->status !== 'Pending') {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => "This leave request has already been {$leave->status}.",
+                    ];
+                }
 
-            if ($leave->status !== 'Pending') {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message'   => "This leave request has already been {$leave->status}.",
-                ], 422);
-            }
+                // ========================================
+                // REJECT LEAVE
+                // ========================================
+                if ($validated['status'] === 'Rejected') {
 
-            // ---------------------------------------------------------
-            // REJECT LEAVE
-            // ---------------------------------------------------------
+                    $leave->update([
+                        'status' => 'Rejected',
+                        'is_paid' => 0,
+                    ]);
 
-            if ($validated['status'] === 'Rejected') {
+                    return [
+                        'error' => false,
+                        'leave' => $leave->fresh(),
+                        'balance' => null,
+                        'rejected' => true,
+                    ];
+                }
 
-                $leave->update([
-                    'status'  => 'Rejected',
-                    'is_paid' => 0,
-                ]);
+                // ========================================
+                // APPROVE LEAVE
+                // ========================================
 
-                return response()->json([
-                    'isSuccess' => true,
-                    'message'   => 'Leave request rejected successfully.',
-                    'leave'     => $leave->fresh(),
-                ], 200);
-            }
+                // Fetch leave type
+                $leaveType = LeaveType::where('id', $leave->leave_type_id)
+                    ->first();
 
-            // ---------------------------------------------------------
-            // APPROVE LEAVE
-            // ---------------------------------------------------------
+                if (!$leaveType) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'The leave type associated with this request could not be found.',
+                    ];
+                }
 
-            $result = DB::transaction(function () use ($leave) {
-
-                // -----------------------------------------------------
-                // Lock employee leave balance
-                // -----------------------------------------------------
-
+                // ========================================
+                // VALIDATE EMPLOYEE LEAVE ASSIGNMENT
+                // ========================================
                 $employeeLeave = EmployeeLeaveType::where(
                     'employee_id',
                     $leave->employee_id
@@ -455,102 +571,263 @@ class AttendanceController extends Controller
                     ->first();
 
                 if (!$employeeLeave) {
-                    throw new \Exception(
-                        'This leave type has not been assigned to the employee.'
-                    );
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'This leave type has not been assigned or is inactive for the employee.',
+                    ];
                 }
-
-                // -----------------------------------------------------
-                // Get requested and remaining days
-                // -----------------------------------------------------
 
                 $requestedDays = (float) $leave->total_days;
-                $remainingDays = (float) $employeeLeave->remaining_days;
 
                 if ($requestedDays <= 0) {
-                    throw new \Exception(
-                        'This leave request has an invalid number of leave days.'
-                    );
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'This leave request has an invalid number of leave days.',
+                    ];
                 }
 
-                if ($remainingDays < $requestedDays) {
-                    throw new \Exception(
-                        "The employee does not have enough remaining leave balance. " .
-                            "Remaining: {$remainingDays}, Requested: {$requestedDays}."
-                    );
+                // ========================================
+                // CHECK WHETHER LEAVE USES SHARED BALANCE
+                // ========================================
+                $balanceGroup = $leaveType->balance_group;
+
+                if (!empty($balanceGroup)) {
+
+                    // ====================================
+                    // SHARED BALANCE: SIL / SICK LEAVE
+                    // ====================================
+
+                    $sharedBalance = DB::table('employee_leave_balances')
+                        ->where('employee_id', $leave->employee_id)
+                        ->where('balance_group', $balanceGroup)
+                        ->where('is_archived', 0)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (!$sharedBalance) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'The employee shared leave balance has not been initialized.',
+                        ];
+                    }
+
+                    $allocatedDays = (float) $sharedBalance->allocated_days;
+                    $usedDays = (float) $sharedBalance->used_days;
+                    $remainingDays = (float) $sharedBalance->remaining_days;
+
+                    // Get all leave types under the same balance group
+                    $sharedLeaveTypeIds = LeaveType::where(
+                        'balance_group',
+                        $balanceGroup
+                    )
+                        ->where('is_archived', 0)
+                        ->pluck('id')
+                        ->toArray();
+
+                    // Count OTHER pending requests in the shared group
+                    $otherPendingDays = Leave::where(
+                        'employee_id',
+                        $leave->employee_id
+                    )
+                        ->where('is_archived', 0)
+                        ->where('status', 'Pending')
+                        ->where('id', '!=', $leave->id)
+                        ->whereIn('leave_type_id', $sharedLeaveTypeIds)
+                        ->sum('total_days');
+
+                    // Check that approving this request will not
+                    // leave insufficient balance for other pending requests
+                    $newRemainingDays = $remainingDays - $requestedDays;
+
+                    if ($newRemainingDays < 0) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'The employee does not have enough remaining shared leave balance.',
+                            'remaining_days' => $remainingDays,
+                            'requested_days' => $requestedDays,
+                        ];
+                    }
+
+                    if ($newRemainingDays < (float) $otherPendingDays) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'Approving this request would leave insufficient balance for other pending leave requests.',
+                            'remaining_days' => $remainingDays,
+                            'requested_days' => $requestedDays,
+                            'other_pending_days' => (float) $otherPendingDays,
+                        ];
+                    }
+
+                    // ====================================
+                    // UPDATE SHARED BALANCE
+                    // ====================================
+                    $newUsedDays = $usedDays + $requestedDays;
+
+                    DB::table('employee_leave_balances')
+                        ->where('id', $sharedBalance->id)
+                        ->update([
+                            'used_days' => $newUsedDays,
+                            'remaining_days' => max(0, $newRemainingDays),
+                            'updated_at' => now(),
+                        ]);
+
+                    // ====================================
+                    // SYNCHRONIZE ALL ASSIGNMENTS
+                    // IN THE SAME BALANCE GROUP
+                    // ====================================
+                    EmployeeLeaveType::where(
+                        'employee_id',
+                        $leave->employee_id
+                    )
+                        ->where('is_archived', 0)
+                        ->where('is_active', 1)
+                        ->whereHas('leaveType', function ($query) use ($balanceGroup) {
+                            $query->where('balance_group', $balanceGroup)
+                                ->where('is_archived', 0);
+                        })
+                        ->update([
+                            'allocated_days' => $allocatedDays,
+                            'used_days' => $newUsedDays,
+                            'remaining_days' => max(0, $newRemainingDays),
+                            'updated_at' => now(),
+                        ]);
+
+                    $balanceResponse = [
+                        'balance_group' => $balanceGroup,
+                        'allocated_days' => $allocatedDays,
+                        'used_days' => $newUsedDays,
+                        'remaining_days' => max(0, $newRemainingDays),
+                    ];
+                } else {
+
+                    // ====================================
+                    // NORMAL INDIVIDUAL LEAVE BALANCE
+                    // ====================================
+                    $allocatedDays = (float) $employeeLeave->allocated_days;
+                    $usedDays = (float) $employeeLeave->used_days;
+                    $remainingDays = (float) $employeeLeave->remaining_days;
+
+                    // Count other pending requests for this leave type
+                    $otherPendingDays = Leave::where(
+                        'employee_id',
+                        $leave->employee_id
+                    )
+                        ->where('leave_type_id', $leave->leave_type_id)
+                        ->where('is_archived', 0)
+                        ->where('status', 'Pending')
+                        ->where('id', '!=', $leave->id)
+                        ->sum('total_days');
+
+                    $newRemainingDays = $remainingDays - $requestedDays;
+
+                    if ($newRemainingDays < 0) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'The employee does not have enough remaining leave balance.',
+                            'remaining_days' => $remainingDays,
+                            'requested_days' => $requestedDays,
+                        ];
+                    }
+
+                    if ($newRemainingDays < (float) $otherPendingDays) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'Approving this request would leave insufficient balance for other pending leave requests.',
+                            'remaining_days' => $remainingDays,
+                            'requested_days' => $requestedDays,
+                            'other_pending_days' => (float) $otherPendingDays,
+                        ];
+                    }
+
+                    $newUsedDays = $usedDays + $requestedDays;
+
+                    // Update individual assignment
+                    $employeeLeave->update([
+                        'used_days' => $newUsedDays,
+                        'remaining_days' => max(0, $newRemainingDays),
+                    ]);
+
+                    $balanceResponse = [
+                        'allocated_days' => $allocatedDays,
+                        'used_days' => $newUsedDays,
+                        'remaining_days' => max(0, $newRemainingDays),
+                    ];
                 }
 
-                // -----------------------------------------------------
-                // Calculate new balance
-                // -----------------------------------------------------
-
-                $newUsedDays =
-                    (float) $employeeLeave->used_days + $requestedDays;
-
-                $newRemainingDays =
-                    (float) $employeeLeave->remaining_days - $requestedDays;
-
-                if ($newRemainingDays < 0) {
-                    $newRemainingDays = 0;
-                }
-
-                // -----------------------------------------------------
-                // Update employee leave balance
-                // -----------------------------------------------------
-
-                $employeeLeave->update([
-                    'used_days'      => $newUsedDays,
-                    'remaining_days' => $newRemainingDays,
-                ]);
-
-                // -----------------------------------------------------
-                // Approve leave
-                // -----------------------------------------------------
-
+                // ========================================
+                // APPROVE LEAVE REQUEST
+                // ========================================
                 $leave->update([
-                    'status'  => 'Approved',
+                    'status' => 'Approved',
                     'is_paid' => 1,
                 ]);
 
-                // -----------------------------------------------------
-                // Return fresh records
-                // -----------------------------------------------------
-
                 return [
+                    'error' => false,
                     'leave' => $leave->fresh(),
-                    'balance' => $employeeLeave->fresh(),
+                    'balance' => $balanceResponse,
+                    'rejected' => false,
                 ];
             });
 
-            // ---------------------------------------------------------
-            // Log approval
-            // ---------------------------------------------------------
+            // ========================================
+            // HANDLE ERRORS
+            // ========================================
+            if ($result['error']) {
+                return response()->json([
+                    'isSuccess' => false,
+                    'message' => $result['message'],
+                    'data' => $result,
+                ], $result['status']);
+            }
 
+            // ========================================
+            // REJECTION RESPONSE
+            // ========================================
+            if ($result['rejected']) {
+
+                Log::info(
+                    "Leave request ID {$id} rejected for employee ID {$result['leave']->employee_id}."
+                );
+
+                return response()->json([
+                    'isSuccess' => true,
+                    'message' => 'Leave request rejected successfully.',
+                    'leave' => $result['leave'],
+                ], 200);
+            }
+
+            // ========================================
+            // LOG APPROVAL
+            // ========================================
             Log::info(
-                "Leave request ID {$leave->id} approved for employee ID " .
-                    "{$leave->employee_id}. {$leave->total_days} working day(s) deducted."
+                "Leave request ID {$id} approved for employee ID " .
+                    "{$result['leave']->employee_id}. " .
+                    "{$result['leave']->total_days} working day(s) deducted."
             );
 
-            // ---------------------------------------------------------
-            // Return response
-            // ---------------------------------------------------------
-
+            // ========================================
+            // SUCCESS RESPONSE
+            // ========================================
             return response()->json([
                 'isSuccess' => true,
-                'message'   => 'Leave request approved successfully.',
-                'leave'     => $result['leave'],
-                'balance'   => [
-                    'allocated_days' => $result['balance']->allocated_days,
-                    'used_days'      => $result['balance']->used_days,
-                    'remaining_days' => $result['balance']->remaining_days,
-                ],
+                'message' => 'Leave request approved successfully.',
+                'leave' => $result['leave'],
+                'balance' => $result['balance'],
             ], 200);
         } catch (\Illuminate\Validation\ValidationException $e) {
 
             return response()->json([
                 'isSuccess' => false,
-                'message'   => 'The given data was invalid.',
-                'errors'    => $e->errors(),
+                'message' => 'The given data was invalid.',
+                'errors' => $e->errors(),
             ], 422);
         } catch (\Exception $e) {
 
@@ -563,9 +840,9 @@ class AttendanceController extends Controller
 
             return response()->json([
                 'isSuccess' => false,
-                'message'   => 'Failed to confirm leave request.',
-                'error'     => $e->getMessage(),
-            ], 422);
+                'message' => 'Failed to confirm leave request.',
+                'error' => $e->getMessage(),
+            ], 500);
         }
     }
 
@@ -1612,10 +1889,13 @@ class AttendanceController extends Controller
     //Request Leave
 
 
+
     public function requestLeave(Request $request)
     {
         try {
-            // Get authenticated employee
+            // ========================================
+            // AUTHENTICATED EMPLOYEE
+            // ========================================
             $employee = $request->user();
 
             if (!$employee) {
@@ -1625,7 +1905,6 @@ class AttendanceController extends Controller
                 ], 401);
             }
 
-            // Make sure employee is not archived
             if ($employee->is_archived) {
                 return response()->json([
                     'isSuccess' => false,
@@ -1633,7 +1912,9 @@ class AttendanceController extends Controller
                 ], 403);
             }
 
-            // Validate input
+            // ========================================
+            // VALIDATION
+            // ========================================
             $validated = $request->validate([
                 'leave_type_id' => 'required|exists:leave_types,id',
                 'start_date' => 'required|date',
@@ -1641,7 +1922,9 @@ class AttendanceController extends Controller
                 'reason' => 'nullable|string|max:500',
             ]);
 
-            // Fetch active leave type
+            // ========================================
+            // FETCH ACTIVE LEAVE TYPE
+            // ========================================
             $leaveType = LeaveType::where('id', $validated['leave_type_id'])
                 ->where('is_active', 1)
                 ->where('is_archived', 0)
@@ -1654,7 +1937,10 @@ class AttendanceController extends Controller
                 ], 422);
             }
 
-            // Calculate working days only (Monday to Friday)
+            // ========================================
+            // CALCULATE WORKING DAYS
+            // MONDAY TO FRIDAY
+            // ========================================
             $startDate = Carbon::parse($validated['start_date']);
             $endDate = Carbon::parse($validated['end_date']);
 
@@ -1669,7 +1955,6 @@ class AttendanceController extends Controller
                 $currentDate->addDay();
             }
 
-            // Check at least one working day
             if ($days <= 0) {
                 return response()->json([
                     'isSuccess' => false,
@@ -1677,86 +1962,206 @@ class AttendanceController extends Controller
                 ], 422);
             }
 
-            // Fetch employee leave assignment
-            $employeeLeave = EmployeeLeaveType::where(
-                'employee_id',
-                $employee->id
-            )
-                ->where('leave_type_id', $validated['leave_type_id'])
-                ->where('is_archived', 0)
-                ->first();
+            // ========================================
+            // PROCESS LEAVE REQUEST
+            // ========================================
+            $result = DB::transaction(function () use (
+                $employee,
+                $leaveType,
+                $validated,
+                $days
+            ) {
 
-            if (!$employeeLeave) {
+                // ========================================
+                // CHECK EMPLOYEE LEAVE ASSIGNMENT
+                // ========================================
+                $employeeLeave = EmployeeLeaveType::where(
+                    'employee_id',
+                    $employee->id
+                )
+                    ->where('leave_type_id', $leaveType->id)
+                    ->where('is_archived', 0)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$employeeLeave) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'This leave type has not been assigned to your account.',
+                    ];
+                }
+
+                if ((int) $employeeLeave->is_active !== 1) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'This leave type is currently inactive for your account.',
+                    ];
+                }
+
+                // ========================================
+                // GET AVAILABLE LEAVE BALANCE
+                // ========================================
+                $balanceGroup = $leaveType->balance_group;
+
+                if (!empty($balanceGroup)) {
+
+                    // ------------------------------------
+                    // SHARED BALANCE
+                    // Example: SIL and Sick Leave
+                    // ------------------------------------
+                    $sharedBalance = DB::table('employee_leave_balances')
+                        ->where('employee_id', $employee->id)
+                        ->where('balance_group', $balanceGroup)
+                        ->where('is_archived', 0)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (!$sharedBalance) {
+                        return [
+                            'error' => true,
+                            'status' => 422,
+                            'message' => 'Your shared leave balance has not been initialized. Please contact HR.',
+                        ];
+                    }
+
+                    $allocatedDays = (float) $sharedBalance->allocated_days;
+                    $usedDays = (float) $sharedBalance->used_days;
+                    $remainingDays = (float) $sharedBalance->remaining_days;
+
+                    // Get all leave types belonging to this group
+                    $sharedLeaveTypeIds = LeaveType::where(
+                        'balance_group',
+                        $balanceGroup
+                    )
+                        ->where('is_archived', 0)
+                        ->pluck('id')
+                        ->toArray();
+
+                    // Count pending requests from all leave types
+                    // in this shared balance group
+                    $pendingDays = Leave::where('employee_id', $employee->id)
+                        ->where('is_archived', 0)
+                        ->where('status', 'Pending')
+                        ->whereIn('leave_type_id', $sharedLeaveTypeIds)
+                        ->sum('total_days');
+                } else {
+
+                    // ------------------------------------
+                    // NORMAL INDIVIDUAL BALANCE
+                    // ------------------------------------
+                    $allocatedDays = (float) $employeeLeave->allocated_days;
+                    $usedDays = (float) $employeeLeave->used_days;
+                    $remainingDays = (float) $employeeLeave->remaining_days;
+
+                    // Count pending requests for this leave type
+                    $pendingDays = Leave::where('employee_id', $employee->id)
+                        ->where('leave_type_id', $leaveType->id)
+                        ->where('is_archived', 0)
+                        ->where('status', 'Pending')
+                        ->sum('total_days');
+                }
+
+                // ========================================
+                // CALCULATE ACTUAL AVAILABLE BALANCE
+                // ========================================
+                $availableDays = max(0, $remainingDays - (float) $pendingDays);
+
+                if ($availableDays <= 0) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'You have no available leave balance for this leave type.',
+                        'remaining_days' => $remainingDays,
+                        'pending_days' => (float) $pendingDays,
+                    ];
+                }
+
+                // ========================================
+                // CHECK REQUESTED DAYS
+                // ========================================
+                if ($days > $availableDays) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => "You only have {$availableDays} available day(s) after pending requests.",
+                        'allocated_days' => $allocatedDays,
+                        'used_days' => $usedDays,
+                        'remaining_days' => $remainingDays,
+                        'pending_days' => (float) $pendingDays,
+                        'available_days' => $availableDays,
+                        'requested_days' => $days,
+                    ];
+                }
+
+                // ========================================
+                // PREVENT OVERLAPPING PENDING / APPROVED
+                // ========================================
+                $overlappingLeave = Leave::where(
+                    'employee_id',
+                    $employee->id
+                )
+                    ->where('is_archived', 0)
+                    ->whereIn('status', ['Pending', 'Approved'])
+                    ->where('start_date', '<=', $validated['end_date'])
+                    ->where('end_date', '>=', $validated['start_date'])
+                    ->first();
+
+                if ($overlappingLeave) {
+                    return [
+                        'error' => true,
+                        'status' => 422,
+                        'message' => 'You already have a pending or approved leave that overlaps with these dates.',
+                        'existing_leave' => $overlappingLeave,
+                    ];
+                }
+
+                // ========================================
+                // CREATE LEAVE REQUEST
+                // ========================================
+                $leave = Leave::create([
+                    'employee_id' => $employee->id,
+                    'leave_type_id' => $leaveType->id,
+                    'start_date' => $validated['start_date'],
+                    'end_date' => $validated['end_date'],
+                    'reason' => $validated['reason'] ?? null,
+                    'total_days' => $days,
+                    'status' => 'Pending',
+                    'is_archived' => 0,
+                    'is_paid' => 1,
+                ]);
+
+                return [
+                    'error' => false,
+                    'leave' => $leave,
+                    'balance' => [
+                        'balance_group' => $balanceGroup,
+                        'allocated_days' => $allocatedDays,
+                        'used_days' => $usedDays,
+                        'remaining_days' => $remainingDays,
+                        'pending_days' => (float) $pendingDays + $days,
+                        'available_days' => max(0, $availableDays - $days),
+                    ],
+                ];
+            });
+
+            // ========================================
+            // HANDLE TRANSACTION VALIDATION ERRORS
+            // ========================================
+            if ($result['error']) {
                 return response()->json([
                     'isSuccess' => false,
-                    'message' => 'This leave type has not been assigned to your account.',
-                    'leave_type_id' => $validated['leave_type_id'],
-                ], 422);
+                    'message' => $result['message'],
+                    'data' => $result,
+                ], $result['status']);
             }
 
-            // Check leave assignment status
-            if ((int) $employeeLeave->is_active !== 1) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => 'This leave type is currently inactive for your account.',
-                ], 422);
-            }
+            $leave = $result['leave'];
 
-            // Check remaining balance
-            if ((float) $employeeLeave->remaining_days <= 0) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => 'You have no remaining leave balance for this leave type.',
-                    'remaining_days' => $employeeLeave->remaining_days,
-                ], 422);
-            }
-
-            // Check requested days against remaining balance
-            if ($days > (float) $employeeLeave->remaining_days) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => "You only have {$employeeLeave->remaining_days} day(s) remaining.",
-                    'remaining_days' => $employeeLeave->remaining_days,
-                    'requested_days' => $days,
-                ], 422);
-            }
-
-            // Prevent overlapping Pending / Approved leave
-            $overlappingLeave = Leave::where(
-                'employee_id',
-                $employee->id
-            )
-                ->where('is_archived', 0)
-                ->whereIn('status', ['Pending', 'Approved'])
-                ->where('start_date', '<=', $validated['end_date'])
-                ->where('end_date', '>=', $validated['start_date'])
-                ->first();
-
-            if ($overlappingLeave) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => 'You already have a pending or approved leave that overlaps with these dates.',
-                    'existing_leave' => $overlappingLeave,
-                ], 422);
-            }
-
-            // Prepare leave data
-            $leaveData = [
-                'employee_id' => $employee->id,
-                'leave_type_id' => $validated['leave_type_id'],
-                'start_date' => $validated['start_date'],
-                'end_date' => $validated['end_date'],
-                'reason' => $validated['reason'] ?? null,
-                'total_days' => $days,
-                'status' => 'Pending',
-                'is_archived' => 0,
-                'is_paid' => 1,
-            ];
-
-            // Create leave request
-            $leave = Leave::create($leaveData);
-
-            // Send email notification
+            // ========================================
+            // SEND EMAIL NOTIFICATION
+            // ========================================
             try {
                 $employeeName = trim(
                     ($employee->first_name ?? '') . ' ' .
@@ -1802,7 +2207,6 @@ Status: Pending
 Please log in to the HRIS to review this leave request.
 
 This is an automated notification from the SNL Virtual Partner HRIS.
-
 ";
 
                 Mail::raw($message, function ($mail) use ($subject) {
@@ -1814,37 +2218,39 @@ This is an automated notification from the SNL Virtual Partner HRIS.
                     "Leave notification email sent for employee ID {$employee->id}"
                 );
             } catch (Exception $mailException) {
-                // Do not fail the leave request if email sending fails
+
                 Log::error(
                     'Leave notification email failed: ' .
                         $mailException->getMessage()
                 );
             }
 
-            // Log request
+            // ========================================
+            // LOG REQUEST
+            // ========================================
             Log::info(
                 "Leave request created for employee ID {$employee->id} " .
                     "({$days} working day(s), {$leaveType->leave_name})"
             );
 
-            // Return response
+            // ========================================
+            // SUCCESS RESPONSE
+            // ========================================
             return response()->json([
                 'isSuccess' => true,
                 'message' => 'Leave request submitted successfully.',
                 'leave' => $leave,
-                'balance' => [
-                    'allocated_days' => $employeeLeave->allocated_days,
-                    'used_days' => $employeeLeave->used_days,
-                    'remaining_days' => $employeeLeave->remaining_days,
-                ],
+                'balance' => $result['balance'],
             ], 201);
         } catch (ValidationException $e) {
+
             return response()->json([
                 'isSuccess' => false,
                 'message' => 'The given data was invalid.',
                 'errors' => $e->errors(),
             ], 422);
         } catch (Exception $e) {
+
             Log::error(
                 'Error submitting leave request: ' . $e->getMessage()
             );

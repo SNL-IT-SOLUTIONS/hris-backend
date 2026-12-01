@@ -17,6 +17,7 @@ class EmployeeLeaveType extends Model
         'allocated_days',
         'used_days',
         'remaining_days',
+        'balance_group',
         'is_active',
         'is_archived',
     ];
