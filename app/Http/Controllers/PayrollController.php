@@ -6380,6 +6380,7 @@ class PayrollController extends Controller
 
 
 
+
     public function viewThirteenthMonthCalculation($periodId, $employeeId)
     {
         try {
@@ -6454,7 +6455,7 @@ class PayrollController extends Controller
             // ========================================
             $periodLookup = $payrollPeriods->keyBy('id');
 
-            $breakdown = $payrollRecords->map(function ($record) use ($periodLookup) {
+            $breakdown = $payrollRecords->map(function ($record) use ($periodLookup, $employee) {
 
                 $payrollPeriod = $periodLookup->get($record->payroll_period_id);
 
@@ -6467,6 +6468,7 @@ class PayrollController extends Controller
                     'cutoff_end_date' => $payrollPeriod?->cutoff_end_date,
                     'pay_date' => $payrollPeriod?->pay_date,
 
+                    'base_salary' => round((float) $employee->base_salary, 2),
                     'gross_base' => round((float) $record->gross_base, 2),
                 ];
             });
@@ -6481,6 +6483,7 @@ class PayrollController extends Controller
             // ========================================
             $calculatedAmount = round($totalBasicSalary / 12, 2);
 
+            // SAVED AMOUNT
             $savedAmount = round((float) $thirteenthMonth->amount, 2);
 
             // ========================================
@@ -6498,10 +6501,6 @@ class PayrollController extends Controller
                     ),
                     'department' => $employee->department?->department_name,
                     'position' => $employee->position?->position_name,
-
-                    // BASIC PAY INFORMATION
-                    'base_salary' => round((float) $employee->base_salary, 2),
-                    'base_pay' => round((float) $employee->base_pay, 2),
                 ],
 
                 'thirteenth_month_period' => [
