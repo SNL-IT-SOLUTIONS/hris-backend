@@ -5991,6 +5991,7 @@ class PayrollController extends Controller
         }
     }
 
+
     public function createThirteenthMonthPeriod(Request $request)
     {
         $request->validate([
@@ -6039,14 +6040,24 @@ class PayrollController extends Controller
 
                 $employeeId = $empData['employee_id'];
 
-                // Sum basic salary from processed payroll records only
+                // ========================================
+                // GET TOTAL BASIC SALARY + PAID LEAVE PAY
+                // ========================================
                 $totalBasicSalary = PayrollRecord::where('employee_id', $employeeId)
                     ->whereIn('payroll_period_id', $processedPeriodIds)
                     ->where('is_archived', false)
-                    ->sum('gross_base');
+                    ->selectRaw('
+                    SUM(
+                        COALESCE(gross_base, 0) +
+                        COALESCE(leave_pay, 0)
+                    ) as total
+                ')
+                    ->value('total') ?? 0;
 
-                // 13th month computation
-                $amount = round($totalBasicSalary / 12, 2);
+                // ========================================
+                // CALCULATE 13TH MONTH PAY
+                // ========================================
+                $amount = round((float) $totalBasicSalary / 12, 2);
 
                 // ========================================
                 // INSERT OR UPDATE 13TH MONTH PAY
@@ -6068,11 +6079,13 @@ class PayrollController extends Controller
 
             return response()->json([
                 'isSuccess' => true,
-                'message'   => '13th month period created using processed payroll periods only.',
-                'data'      => [
+                'message'   => '13th month period created successfully, including paid leave compensation.',
+
+                'data' => [
                     'period' => $period,
                     'processed_payroll_periods' => $processedPeriodIds->count(),
                 ],
+
             ], 201);
         } catch (\Exception $e) {
 
@@ -6087,6 +6100,7 @@ class PayrollController extends Controller
             ], 500);
         }
     }
+
 
     public function getThirteenthMonthPeriods()
     {
@@ -6381,6 +6395,8 @@ class PayrollController extends Controller
 
 
 
+
+
     public function viewThirteenthMonthCalculation($periodId, $employeeId)
     {
         try {
@@ -6459,6 +6475,9 @@ class PayrollController extends Controller
 
                 $payrollPeriod = $periodLookup->get($record->payroll_period_id);
 
+                $grossBase = (float) $record->gross_base;
+                $leavePay = (float) $record->leave_pay;
+
                 return [
                     'payroll_record_id' => $record->id,
                     'payroll_period_id' => $record->payroll_period_id,
@@ -6469,36 +6488,49 @@ class PayrollController extends Controller
                     'pay_date' => $payrollPeriod?->pay_date,
 
                     'base_salary' => round((float) $employee->base_salary, 2),
-                    'gross_base' => round((float) $record->gross_base, 2),
+
+                    'gross_base' => round($grossBase, 2),
+                    'leave_pay' => round($leavePay, 2),
+
+                    'total_basic_salary' => round(
+                        $grossBase + $leavePay,
+                        2
+                    ),
                 ];
             });
 
             // ========================================
             // CALCULATE TOTAL BASIC SALARY
             // ========================================
-            $totalBasicSalary = $payrollRecords->sum('gross_base');
+            $totalGrossBase = (float) $payrollRecords->sum('gross_base');
+
+            $totalLeavePay = (float) $payrollRecords->sum('leave_pay');
+
+            $totalBasicSalary = $totalGrossBase + $totalLeavePay;
 
             // ========================================
             // CALCULATE 13TH MONTH PAY
             // ========================================
             $calculatedAmount = round($totalBasicSalary / 12, 2);
 
-            // SAVED AMOUNT
             $savedAmount = round((float) $thirteenthMonth->amount, 2);
 
             // ========================================
             // RESPONSE
             // ========================================
             return response()->json([
+
                 'isSuccess' => true,
                 'message' => '13th month calculation retrieved successfully.',
 
                 'employee' => [
                     'id' => $employee->id,
                     'employee_id' => $employee->employee_id,
+
                     'employee_name' => trim(
                         $employee->first_name . ' ' . $employee->last_name
                     ),
+
                     'department' => $employee->department?->department_name,
                     'position' => $employee->position?->position_name,
                 ],
@@ -6511,14 +6543,21 @@ class PayrollController extends Controller
                 ],
 
                 'calculation' => [
-                    'formula' => 'Total Basic Salary / 12',
+                    'formula' => '(Total Basic Salary + Eligible Paid Leave Pay) / 12',
+
                     'total_payroll_periods' => $payrollRecords->count(),
+
+                    'total_gross_base' => round($totalGrossBase, 2),
+
+                    'total_leave_pay' => round($totalLeavePay, 2),
+
                     'total_basic_salary' => round($totalBasicSalary, 2),
+
                     'divisor' => 12,
+
                     'calculated_amount' => $calculatedAmount,
+
                     'saved_amount' => $savedAmount,
-                    'difference' => round($savedAmount - $calculatedAmount, 2),
-                    'is_match' => abs($savedAmount - $calculatedAmount) < 0.01,
                 ],
 
                 'payroll_breakdown' => $breakdown,
