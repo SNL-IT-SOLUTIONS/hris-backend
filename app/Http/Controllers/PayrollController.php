@@ -6379,6 +6379,7 @@ class PayrollController extends Controller
 
 
 
+
     public function viewThirteenthMonthCalculation($periodId, $employeeId)
     {
         try {
@@ -6480,7 +6481,6 @@ class PayrollController extends Controller
             // ========================================
             $calculatedAmount = round($totalBasicSalary / 12, 2);
 
-            // Saved amount generated previously
             $savedAmount = round((float) $thirteenthMonth->amount, 2);
 
             // ========================================
@@ -6498,6 +6498,10 @@ class PayrollController extends Controller
                     ),
                     'department' => $employee->department?->department_name,
                     'position' => $employee->position?->position_name,
+
+                    // BASIC PAY INFORMATION
+                    'base_salary' => round((float) $employee->base_salary, 2),
+                    'base_pay' => round((float) $employee->base_pay, 2),
                 ],
 
                 'thirteenth_month_period' => [
