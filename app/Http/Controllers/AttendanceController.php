@@ -855,6 +855,7 @@ class AttendanceController extends Controller
 
 
 
+
     public function clockIn(Request $request)
     {
         try {
@@ -879,6 +880,8 @@ class AttendanceController extends Controller
 
             $employee = $user;
 
+            $today = now()->toDateString();
+
             /*
         |--------------------------------------------------------------------------
         | GET EMPLOYEE SHIFT
@@ -892,12 +895,37 @@ class AttendanceController extends Controller
 
             /*
         |--------------------------------------------------------------------------
-        | BLOCK IF THERE IS STILL AN OPEN ATTENDANCE
+        | AUTO-MARK PREVIOUS UNFINISHED ATTENDANCE AS ABSENT
+        |--------------------------------------------------------------------------
+        | If an employee forgot to clock out on a previous day,
+        | automatically mark that attendance as Absent.
+        |--------------------------------------------------------------------------
+        */
+
+            $unfinishedAttendance = Attendance::where('employee_id', $employee->id)
+                ->whereNull('clock_out')
+                ->whereDate('clock_in', '<', $today)
+                ->get();
+
+            foreach ($unfinishedAttendance as $record) {
+
+                $record->update([
+                    'status' => 'Absent',
+                    'is_late' => 0,
+                    'late_minutes' => 0,
+                    'late_deduction' => 0,
+                ]);
+            }
+
+            /*
+        |--------------------------------------------------------------------------
+        | BLOCK IF THERE IS STILL AN OPEN ATTENDANCE TODAY
         |--------------------------------------------------------------------------
         */
 
             $openAttendance = Attendance::where('employee_id', $employee->id)
                 ->whereNull('clock_out')
+                ->whereDate('clock_in', $today)
                 ->latest('clock_in')
                 ->first();
 
@@ -914,10 +942,11 @@ class AttendanceController extends Controller
         */
 
             $lastAttendance = Attendance::where('employee_id', $employee->id)
+                ->whereNotNull('clock_out')
                 ->latest('clock_in')
                 ->first();
 
-            if ($lastAttendance && $lastAttendance->clock_out) {
+            if ($lastAttendance) {
 
                 $hoursSinceClockOut = Carbon::parse(
                     $lastAttendance->clock_out
@@ -954,8 +983,7 @@ class AttendanceController extends Controller
         |--------------------------------------------------------------------------
         | ATTENDANCE STATUS
         |--------------------------------------------------------------------------
-        | TEMPORARILY DISABLED LATE COMPUTATION
-        | All employees will be marked as Present.
+        | Late computation temporarily disabled.
         |--------------------------------------------------------------------------
         */
 
