@@ -5992,6 +5992,116 @@ class PayrollController extends Controller
     }
 
 
+    // public function createThirteenthMonthPeriod(Request $request)
+    // {
+    //     $request->validate([
+    //         'period_name' => 'required|string',
+    //         'start_date'  => 'required|date',
+    //         'end_date'    => 'required|date|after_or_equal:start_date',
+    //         'employees'   => 'required|array|min:1',
+    //         'employees.*.employee_id' => 'required|integer|exists:employees,id',
+    //     ]);
+
+    //     DB::beginTransaction();
+
+    //     try {
+
+    //         // ========================================
+    //         // CREATE 13TH MONTH PERIOD
+    //         // ========================================
+    //         $period = ThirteenthMonthPeriod::create([
+    //             'period_name' => $request->period_name,
+    //             'start_date'  => $request->start_date,
+    //             'end_date'    => $request->end_date,
+    //             'is_locked'   => false,
+    //             'is_draft'    => true,
+    //             'is_archived' => false,
+    //         ]);
+
+    //         // ========================================
+    //         // GET ONLY PROCESSED, NON-ARCHIVED PAYROLL PERIODS
+    //         // ========================================
+    //         $processedPeriodIds = PayrollPeriod::where('status', 'processed')
+    //             ->where('is_archived', false)
+    //             ->whereDate('cutoff_start_date', '<=', $period->end_date)
+    //             ->whereDate('cutoff_end_date', '>=', $period->start_date)
+    //             ->pluck('id');
+
+    //         if ($processedPeriodIds->isEmpty()) {
+    //             throw new \Exception(
+    //                 'No processed payroll periods found within the selected 13th month period.'
+    //             );
+    //         }
+
+    //         // ========================================
+    //         // GENERATE 13TH MONTH PAY FOR EACH EMPLOYEE
+    //         // ========================================
+    //         foreach ($request->employees as $empData) {
+
+    //             $employeeId = $empData['employee_id'];
+
+    //             // ========================================
+    //             // GET TOTAL BASIC SALARY + PAID LEAVE PAY
+    //             // ========================================
+    //             $totalBasicSalary = PayrollRecord::where('employee_id', $employeeId)
+    //                 ->whereIn('payroll_period_id', $processedPeriodIds)
+    //                 ->where('is_archived', false)
+    //                 ->selectRaw('
+    //                 SUM(
+    //                     COALESCE(gross_base, 0) +
+    //                     COALESCE(leave_pay, 0)
+    //                 ) as total
+    //             ')
+    //                 ->value('total') ?? 0;
+
+    //             // ========================================
+    //             // CALCULATE 13TH MONTH PAY
+    //             // ========================================
+    //             $amount = round((float) $totalBasicSalary / 12, 2);
+
+    //             // ========================================
+    //             // INSERT OR UPDATE 13TH MONTH PAY
+    //             // ========================================
+    //             ThirteenthMonth::updateOrCreate(
+    //                 [
+    //                     'period_id'   => $period->id,
+    //                     'employee_id' => $employeeId,
+    //                 ],
+    //                 [
+    //                     'amount'      => $amount,
+    //                     'remarks'     => null,
+    //                     'is_archived' => false,
+    //                 ]
+    //             );
+    //         }
+
+    //         DB::commit();
+
+    //         return response()->json([
+    //             'isSuccess' => true,
+    //             'message'   => '13th month period created successfully, including paid leave compensation.',
+
+    //             'data' => [
+    //                 'period' => $period,
+    //                 'processed_payroll_periods' => $processedPeriodIds->count(),
+    //             ],
+
+    //         ], 201);
+    //     } catch (\Exception $e) {
+
+    //         DB::rollBack();
+
+    //         Log::error('13th month generation failed: ' . $e->getMessage());
+
+    //         return response()->json([
+    //             'isSuccess' => false,
+    //             'message'   => 'Failed to generate 13th month.',
+    //             'error'     => $e->getMessage(),
+    //         ], 500);
+    //     }
+    // }
+
+
     public function createThirteenthMonthPeriod(Request $request)
     {
         $request->validate([
@@ -6041,15 +6151,18 @@ class PayrollController extends Controller
                 $employeeId = $empData['employee_id'];
 
                 // ========================================
-                // GET TOTAL BASIC SALARY + PAID LEAVE PAY
+                // GET BASIC SALARY + PAID LEAVE PAY
+                // EXCLUDE HOLIDAY PAY AND OVERTIME PAY
                 // ========================================
                 $totalBasicSalary = PayrollRecord::where('employee_id', $employeeId)
                     ->whereIn('payroll_period_id', $processedPeriodIds)
                     ->where('is_archived', false)
                     ->selectRaw('
                     SUM(
-                        COALESCE(gross_base, 0) +
-                        COALESCE(leave_pay, 0)
+                        COALESCE(gross_base, 0)
+                        - COALESCE(holiday_pay, 0)
+                        - COALESCE(overtime_pay, 0)
+                        + COALESCE(leave_pay, 0)
                     ) as total
                 ')
                     ->value('total') ?? 0;
@@ -6079,7 +6192,7 @@ class PayrollController extends Controller
 
             return response()->json([
                 'isSuccess' => true,
-                'message'   => '13th month period created successfully, including paid leave compensation.',
+                'message'   => '13th month period created successfully. Holiday pay and overtime pay are excluded.',
 
                 'data' => [
                     'period' => $period,
@@ -6100,6 +6213,7 @@ class PayrollController extends Controller
             ], 500);
         }
     }
+
 
 
     public function getThirteenthMonthPeriods()
