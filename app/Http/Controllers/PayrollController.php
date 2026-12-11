@@ -6518,6 +6518,7 @@ class PayrollController extends Controller
 
 
 
+
     public function viewThirteenthMonthCalculation($periodId, $employeeId)
     {
         try {
@@ -6596,8 +6597,41 @@ class PayrollController extends Controller
 
                 $payrollPeriod = $periodLookup->get($record->payroll_period_id);
 
+                // ========================================
+                // RAW PAYROLL VALUES
+                // ========================================
                 $grossBase = (float) $record->gross_base;
                 $leavePay = (float) $record->leave_pay;
+
+                $holidayPay = (float) $record->holiday_pay;
+                $nightDiffPay = (float) $record->night_diff_pay;
+
+                // ========================================
+                // CALCULATE OVERTIME PAY
+                // ========================================
+                $overtimeHours = (float) $record->overtime_hours;
+
+                $overtimePay = (
+                    ((float) $record->daily_rate / 8)
+                    * 1.25
+                    * $overtimeHours
+                );
+
+                // ========================================
+                // EXCLUDE ADDITIONAL COMPENSATION
+                // ========================================
+                $excludedCompensation = $holidayPay
+                    + $overtimePay
+                    + $nightDiffPay;
+
+                // ========================================
+                // CALCULATE ELIGIBLE BASIC SALARY
+                // ========================================
+                $eligibleBasicSalary = $grossBase
+                    - $excludedCompensation;
+
+                // Add eligible paid leave compensation
+                $totalBasicSalary = $eligibleBasicSalary + $leavePay;
 
                 return [
                     'payroll_record_id' => $record->id,
@@ -6610,24 +6644,57 @@ class PayrollController extends Controller
 
                     'base_salary' => round((float) $employee->base_salary, 2),
 
+                    // Original payroll values
                     'gross_base' => round($grossBase, 2),
+
+                    // Excluded compensation
+                    'excluded_compensation' => [
+                        'holiday_pay' => round($holidayPay, 2),
+                        'overtime_hours' => round($overtimeHours, 2),
+                        'overtime_pay' => round($overtimePay, 2),
+                        'night_diff_pay' => round($nightDiffPay, 2),
+                        'total_excluded' => round($excludedCompensation, 2),
+                    ],
+
+                    // Eligible compensation
+                    'eligible_basic_salary' => round($eligibleBasicSalary, 2),
                     'leave_pay' => round($leavePay, 2),
 
-                    'total_basic_salary' => round(
-                        $grossBase + $leavePay,
-                        2
-                    ),
+                    'total_basic_salary' => round($totalBasicSalary, 2),
                 ];
             });
 
             // ========================================
-            // CALCULATE TOTAL BASIC SALARY
+            // CALCULATE TOTALS
             // ========================================
             $totalGrossBase = (float) $payrollRecords->sum('gross_base');
 
+            $totalHolidayPay = (float) $payrollRecords->sum('holiday_pay');
+
+            $totalNightDiffPay = (float) $payrollRecords->sum('night_diff_pay');
+
+            $totalOvertimePay = $payrollRecords->sum(function ($record) {
+
+                return (
+                    ((float) $record->daily_rate / 8)
+                    * 1.25
+                    * (float) $record->overtime_hours
+                );
+            });
+
+            $totalExcludedCompensation = $totalHolidayPay
+                + $totalNightDiffPay
+                + $totalOvertimePay;
+
+            $totalEligibleBasicSalary = $totalGrossBase
+                - $totalExcludedCompensation;
+
             $totalLeavePay = (float) $payrollRecords->sum('leave_pay');
 
-            $totalBasicSalary = $totalGrossBase + $totalLeavePay;
+            // ========================================
+            // TOTAL 13TH MONTH BASIS
+            // ========================================
+            $totalBasicSalary = $totalEligibleBasicSalary + $totalLeavePay;
 
             // ========================================
             // CALCULATE 13TH MONTH PAY
@@ -6664,11 +6731,27 @@ class PayrollController extends Controller
                 ],
 
                 'calculation' => [
-                    'formula' => '(Total Basic Salary + Eligible Paid Leave Pay) / 12',
+
+                    'formula' => '(Eligible Basic Salary + Eligible Paid Leave Pay) / 12',
 
                     'total_payroll_periods' => $payrollRecords->count(),
 
+                    // Original gross base
                     'total_gross_base' => round($totalGrossBase, 2),
+
+                    // Excluded compensation
+                    'excluded_compensation' => [
+                        'total_holiday_pay' => round($totalHolidayPay, 2),
+                        'total_overtime_pay' => round($totalOvertimePay, 2),
+                        'total_night_diff_pay' => round($totalNightDiffPay, 2),
+                        'total_excluded' => round($totalExcludedCompensation, 2),
+                    ],
+
+                    // Eligible salary
+                    'total_eligible_basic_salary' => round(
+                        $totalEligibleBasicSalary,
+                        2
+                    ),
 
                     'total_leave_pay' => round($totalLeavePay, 2),
 
