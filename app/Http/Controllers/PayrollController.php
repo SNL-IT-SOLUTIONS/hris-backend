@@ -6102,6 +6102,7 @@ class PayrollController extends Controller
     // }
 
 
+
     public function createThirteenthMonthPeriod(Request $request)
     {
         $request->validate([
@@ -6129,7 +6130,7 @@ class PayrollController extends Controller
             ]);
 
             // ========================================
-            // GET ONLY PROCESSED, NON-ARCHIVED PAYROLL PERIODS
+            // GET PROCESSED, NON-ARCHIVED PAYROLL PERIODS
             // ========================================
             $processedPeriodIds = PayrollPeriod::where('status', 'processed')
                 ->where('is_archived', false)
@@ -6151,8 +6152,8 @@ class PayrollController extends Controller
                 $employeeId = $empData['employee_id'];
 
                 // ========================================
-                // GET BASIC SALARY + PAID LEAVE PAY
-                // EXCLUDE HOLIDAY PAY AND OVERTIME PAY
+                // GET BASIC SALARY + PAID LEAVE
+                // EXCLUDE HOLIDAY, OVERTIME, NIGHT DIFFERENTIAL
                 // ========================================
                 $totalBasicSalary = PayrollRecord::where('employee_id', $employeeId)
                     ->whereIn('payroll_period_id', $processedPeriodIds)
@@ -6161,7 +6162,12 @@ class PayrollController extends Controller
                     SUM(
                         COALESCE(gross_base, 0)
                         - COALESCE(holiday_pay, 0)
-                        - COALESCE(overtime_pay, 0)
+                        - (
+                            (COALESCE(daily_rate, 0) / 8)
+                            * 1.25
+                            * COALESCE(overtime_hours, 0)
+                        )
+                        - COALESCE(night_diff_pay, 0)
                         + COALESCE(leave_pay, 0)
                     ) as total
                 ')
@@ -6192,7 +6198,7 @@ class PayrollController extends Controller
 
             return response()->json([
                 'isSuccess' => true,
-                'message'   => '13th month period created successfully. Holiday pay and overtime pay are excluded.',
+                'message'   => '13th month period created successfully. Only basic salary and paid leave compensation are included.',
 
                 'data' => [
                     'period' => $period,
@@ -6213,6 +6219,7 @@ class PayrollController extends Controller
             ], 500);
         }
     }
+
 
 
 
