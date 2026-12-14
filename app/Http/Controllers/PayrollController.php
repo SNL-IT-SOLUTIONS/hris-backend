@@ -6261,18 +6261,75 @@ class PayrollController extends Controller
 
 
 
-    public function getThirteenthMonthPeriods()
-    {
-        $periods = ThirteenthMonthPeriod::where('is_archived', false)
-            ->orderBy('created_at', 'desc')
-            ->get();
+public function getThirteenthMonthPeriods()
+{
+    $periods = ThirteenthMonthPeriod::where('is_archived', false)
+        ->orderBy('created_at', 'desc')
+        ->get();
 
-        return response()->json([
-            'isSuccess' => true,
-            'message' => '13th month periods retrieved successfully.',
-            'data' => $periods,
-        ]);
-    }
+    // ========================================
+    // GET SUMMARY PER PERIOD
+    // ========================================
+    $periodSummaries = DB::table('thirteenth_month_pays')
+        ->selectRaw('
+            period_id,
+            COUNT(*) AS total_employees,
+            SUM(amount) AS total_amount
+        ')
+        ->where('is_archived', false)
+        ->groupBy('period_id')
+        ->get()
+        ->keyBy('period_id');
+
+    // ========================================
+    // ATTACH SUMMARY TO EACH PERIOD
+    // ========================================
+    $periods->transform(function ($period) use ($periodSummaries) {
+
+        $summary = $periodSummaries->get($period->id);
+
+        $period->summary = [
+            'total_employees' => (int) ($summary->total_employees ?? 0),
+            'total_amount' => round((float) ($summary->total_amount ?? 0), 2),
+        ];
+
+        return $period;
+    });
+
+    // ========================================
+    // OVERALL SUMMARY
+    // ========================================
+    $overallSummary = DB::table('thirteenth_month_pays')
+        ->where('is_archived', false)
+        ->join(
+            'thirteenth_month_periods',
+            'thirteenth_month_pays.period_id',
+            '=',
+            'thirteenth_month_periods.id'
+        )
+        ->where('thirteenth_month_periods.is_archived', false)
+        ->selectRaw('
+            COUNT(*) AS total_records,
+            COUNT(DISTINCT thirteenth_month_pays.employee_id) AS total_employees,
+            SUM(thirteenth_month_pays.amount) AS total_amount
+        ')
+        ->first();
+
+    return response()->json([
+        'isSuccess' => true,
+        'message' => '13th month periods retrieved successfully.',
+
+        'summary' => [
+            'total_periods' => $periods->count(),
+            'total_records' => (int) ($overallSummary->total_records ?? 0),
+            'total_employees' => (int) ($overallSummary->total_employees ?? 0),
+            'total_amount' => round((float) ($overallSummary->total_amount ?? 0), 2),
+        ],
+
+        'data' => $periods,
+    ]);
+}
+
 
 
 
@@ -6549,12 +6606,6 @@ class PayrollController extends Controller
             ], 500);
         }
     }
-
-
-
-
-
-
 
 
 
