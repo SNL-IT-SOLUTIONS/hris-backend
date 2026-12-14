@@ -6118,16 +6118,38 @@ class PayrollController extends Controller
         try {
 
             // ========================================
-            // CREATE 13TH MONTH PERIOD
+            // CREATE OR REUSE EXISTING 13TH MONTH PERIOD
+            // PREVENT DUPLICATE PERIODS
             // ========================================
-            $period = ThirteenthMonthPeriod::create([
-                'period_name' => $request->period_name,
-                'start_date'  => $request->start_date,
-                'end_date'    => $request->end_date,
-                'is_locked'   => false,
-                'is_draft'    => true,
-                'is_archived' => false,
-            ]);
+            $period = ThirteenthMonthPeriod::whereDate(
+                'start_date',
+                $request->start_date
+            )
+                ->whereDate('end_date', $request->end_date)
+                ->where('is_archived', false)
+                ->orderByDesc('id')
+                ->first();
+
+            if ($period && $period->is_locked) {
+                throw new \Exception(
+                    'This 13th month period is locked and cannot be regenerated.'
+                );
+            }
+
+            if (!$period) {
+                $period = ThirteenthMonthPeriod::create([
+                    'period_name' => $request->period_name,
+                    'start_date'  => $request->start_date,
+                    'end_date'    => $request->end_date,
+                    'is_locked'   => false,
+                    'is_draft'    => true,
+                    'is_archived' => false,
+                ]);
+            } else {
+                $period->update([
+                    'period_name' => $request->period_name,
+                ]);
+            }
 
             // ========================================
             // GET PROCESSED, NON-ARCHIVED PAYROLL PERIODS
@@ -6152,10 +6174,26 @@ class PayrollController extends Controller
                 $employeeId = $empData['employee_id'];
 
                 // ========================================
-                // GET BASIC SALARY + PAID LEAVE
-                // EXCLUDE HOLIDAY, OVERTIME, NIGHT DIFFERENTIAL
+                // BASIC SALARY + PAID LEAVE
+                //
+                // INCLUDED:
+                // - Basic salary (gross_base)
+                // - Paid leave (leave_pay)
+                //
+                // EXCLUDED:
+                // - Holiday pay
+                // - Overtime
+                // - Night differential
+                //
+                // NOTE:
+                // Night differential is a separate payroll
+                // component. Do not deduct it again from
+                // gross_base.
                 // ========================================
-                $totalBasicSalary = PayrollRecord::where('employee_id', $employeeId)
+                $totalBasicSalary = PayrollRecord::where(
+                    'employee_id',
+                    $employeeId
+                )
                     ->whereIn('payroll_period_id', $processedPeriodIds)
                     ->where('is_archived', false)
                     ->selectRaw('
@@ -6167,9 +6205,8 @@ class PayrollController extends Controller
                             * 1.25
                             * COALESCE(overtime_hours, 0)
                         )
-                        - COALESCE(night_diff_pay, 0)
                         + COALESCE(leave_pay, 0)
-                    ) as total
+                    ) AS total
                 ')
                     ->value('total') ?? 0;
 
@@ -6198,11 +6235,12 @@ class PayrollController extends Controller
 
             return response()->json([
                 'isSuccess' => true,
-                'message'   => '13th month period created successfully. Only basic salary and paid leave compensation are included.',
+                'message'   => '13th month period generated successfully. Basic salary and paid leave are included, while holiday pay, overtime, and night differential are excluded.',
 
                 'data' => [
                     'period' => $period,
                     'processed_payroll_periods' => $processedPeriodIds->count(),
+                    'employees_generated' => count($request->employees),
                 ],
 
             ], 201);
